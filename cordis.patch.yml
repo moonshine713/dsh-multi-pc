@@ -1,0 +1,6 @@
+# Multi-PC Sync & Live Remote Workspace plugin for DeepSeek Harness.
+# Configuration & paired state live in <DSH_HOME>/multi-pc/state.json and
+# device Ed25519 keys live in <DSH_HOME>/multi-pc/identity.json (never synced).
+- insert:
+    - id: dsh-multi-pc
+      name: dsh-multi-pc
