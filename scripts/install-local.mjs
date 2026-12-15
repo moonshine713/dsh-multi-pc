@@ -10,6 +10,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolvePnpmInvocation } from '../lib/sync-engine.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -95,11 +96,13 @@ async function main() {
   console.log(`Backed up original package.json to ${backupPath}`);
 
   if (!opts.skipInstall) {
-    console.log(`Running pnpm install in ${profileDir}...`);
-    execFileSync('pnpm', ['install', '--no-frozen-lockfile'], {
+    const inv = await resolvePnpmInvocation(opts.dshHome);
+    console.log(`Running pnpm install (${inv.source}) in ${profileDir}...`);
+    execFileSync(inv.command, [...inv.argsPrefix, 'install', '--no-frozen-lockfile'], {
       cwd: profileDir,
       stdio: 'inherit',
-      shell: process.platform === 'win32',
+      shell: inv.shell,
+      env: { ...process.env, ...inv.envPatch },
     });
   }
 

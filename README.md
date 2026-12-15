@@ -30,29 +30,32 @@ Work seamlessly between multiple PCs (Windows ↔ macOS ↔ Linux) on the same D
 ### Option 1 (Recommended): Install directly inside DeepSeek Harness Plugins
 
 1. Open **DeepSeek Harness Desktop** -> click **Plugins** in the left sidebar -> click **Install** (or **Add Plugin**).
-2. Paste either of these specs and confirm:
+2. Paste the direct release tarball URL (**no Git required**, recommended on Windows):
    ```text
-   github:mujahidul1slam/dsh-multi-pc
+   https://github.com/mujahidul1slam/dsh-multi-pc/releases/download/v1.0.1/dsh-multi-pc-1.0.1.tgz
    ```
-   *(or `https://github.com/mujahidul1slam/dsh-multi-pc`)*
+   *(Or, if `git` is installed on `PATH`, you can also use `github:mujahidul1slam/dsh-multi-pc` or `https://github.com/mujahidul1slam/dsh-multi-pc`.)*
 3. Restart DeepSeek Harness Desktop when prompted. **Multi-PC** will appear in the left sidebar.
 
 ### DSH CLI
 
 ```bash
-# Desktop profile
+# Desktop profile (no Git required)
+dsh plugin --profile desktop add https://github.com/mujahidul1slam/dsh-multi-pc/releases/download/v1.0.1/dsh-multi-pc-1.0.1.tgz
+
+# Or via Git (requires git on PATH)
 dsh plugin --profile desktop add github:mujahidul1slam/dsh-multi-pc
 
 # Web profile
-dsh plugin --profile web add github:mujahidul1slam/dsh-multi-pc
+dsh plugin --profile web add https://github.com/mujahidul1slam/dsh-multi-pc/releases/download/v1.0.1/dsh-multi-pc-1.0.1.tgz
 ```
 
 ### Option 2: Install from Release Tarball or Local Checkout
 
-Download `dsh-multi-pc-1.0.0.tgz` from [Releases](https://github.com/mujahidul1slam/dsh-multi-pc/releases) (or run `npm install && npm pack` locally), then install via **Plugins → Install** using the full local path or URL to the `.tgz`, or run:
+Download `dsh-multi-pc-1.0.1.tgz` from [Releases](https://github.com/mujahidul1slam/dsh-multi-pc/releases) (or run `npm install && npm pack` locally), then install via **Plugins → Install** using the full local path or URL to the `.tgz`, or run:
 
 ```bash
-node scripts/install-local.mjs --profile desktop --tgz dsh-multi-pc-1.0.0.tgz
+node scripts/install-local.mjs --profile desktop --tgz dsh-multi-pc-1.0.1.tgz
 ```
 
 Or with `pnpm` inside `~/.dsh/profiles/desktop` (Windows: `%USERPROFILE%\.dsh\profiles\desktop`):
