@@ -37,6 +37,16 @@ Work seamlessly between multiple PCs (Windows ↔ macOS ↔ Linux) on the same D
    *(or `https://github.com/mujahidul1slam/dsh-multi-pc`)*
 3. Restart DeepSeek Harness Desktop when prompted. **Multi-PC** will appear in the left sidebar.
 
+### DSH CLI
+
+```bash
+# Desktop profile
+dsh plugin --profile desktop add github:mujahidul1slam/dsh-multi-pc
+
+# Web profile
+dsh plugin --profile web add github:mujahidul1slam/dsh-multi-pc
+```
+
 ### Option 2: Install from Release Tarball or Local Checkout
 
 Download `dsh-multi-pc-1.0.0.tgz` from [Releases](https://github.com/mujahidul1slam/dsh-multi-pc/releases) (or run `npm install && npm pack` locally), then install via **Plugins → Install** using the full local path or URL to the `.tgz`, or run:
@@ -86,3 +96,16 @@ npm run check   # syntax check all .js / .mjs files
 npm test        # unit + integration tests
 npm run smoke   # live 2-PC end-to-end simulation
 ```
+
+---
+
+## Compatibility & License
+
+- **DeepSeek Harness**: `>= 0.2.0` (tested on DSH NEXT `0.3.0-rc.1`)
+- **Node.js**: `>= 22.6`
+- **Platforms**: Windows, macOS, Linux
+- **License**: [MIT](LICENSE)
+
+## Plugin Directory Listing
+
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
