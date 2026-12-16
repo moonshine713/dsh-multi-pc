@@ -2,9 +2,19 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { promises as fs } from 'node:fs';
 import { ConfigStore } from '../lib/config-store.js';
 import { createMultiPcRuntime } from '../lib/index.js';
+import { encodeSessionSlug } from '../lib/paths.js';
+import {
+  buildSessionProjCacheRecord,
+  hasZstdSupport,
+  isEventPrefix,
+  parseSessionLogBuffer,
+  parseSessionSyncRelPath,
+  rewriteSessionHeaderCwd,
+} from '../lib/session-codec.js';
 import {
   SyncEngine,
   exportPortableCredentialsYaml,
@@ -12,6 +22,21 @@ import {
   mergePnpmWorkspaceYaml,
   resolvePnpmInvocation,
 } from '../lib/sync-engine.js';
+
+function makeZstdSession(sessionId, cwd, events = []) {
+  const header = {
+    type: 'session',
+    version: 4,
+    id: sessionId,
+    createdAt: 1797300000000,
+    cwd,
+    isSeeded: false,
+    delegationDepth: 0,
+    agentPreset: 'standard',
+  };
+  const lines = [JSON.stringify(header), ...events.map(e => JSON.stringify(e))];
+  return zlib.zstdCompressSync(Buffer.from(lines.join('\n') + '\n', 'utf8'));
+}
 
 describe('SyncEngine', () => {
   it('builds manifest across all 5 categories while excluding private & runtime files', async () => {
@@ -406,6 +431,410 @@ describe('SyncEngine', () => {
       const keys = manifest.items.map(i => i.key);
       assert.ok(keys.includes('credentials/workbuddy-vault/global/acct.json'));
       assert.ok(keys.includes('credentials/workbuddy-connect/.workbuddy-ai-auth.json'));
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('parses .v4.jsonl.zstd logs, preserves contentSha256 across CWD rewrites, and builds v7 projcache records', () => {
+    assert.equal(hasZstdSupport(), true);
+    assert.equal(parseSessionSyncRelPath('sessions/--p1--/s.jsonl'), null);
+    const relParsed = parseSessionSyncRelPath('sessions/--E-Work-DSH--/session-abc/session.v4.jsonl.zstd');
+    assert.deepEqual(relParsed, {
+      slug: '--E-Work-DSH--',
+      sessionId: 'session-abc',
+      fileName: 'session.v4.jsonl.zstd',
+      matchKey: 'session:session-abc/session.v4.jsonl.zstd',
+    });
+
+    const origCwd = 'E:\\Work\\Remote\\Proj';
+    const nextCwd = 'C:\\Users\\PeerB\\.dsh\\multi-pc\\remote-workspaces\\peer\\ws\\Proj';
+    const buf = makeZstdSession('session-abc', origCwd, [
+      { type: 'turn/start', seq: 1, time: 1797300001000, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 2,
+        time: 1797300005000,
+        data: { source: { kind: 'user', rpcId: 'r1' }, content: [{ type: 'text', text: 'hi' }] },
+      },
+      {
+        type: 'session/title',
+        seq: 3,
+        time: 1797300006000,
+        data: {
+          title: 'My Real Title',
+          messageSeqs: [2],
+          source: { kind: 'provider', provider: 'session-title-first-prompt-llm' },
+        },
+      },
+      { type: 'turn/end', seq: 4, time: 1797300007000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]);
+
+    const parsed = parseSessionLogBuffer(buf, 'session.v4.jsonl.zstd');
+    assert.ok(parsed);
+    assert.equal(parsed.header.id, 'session-abc');
+    assert.equal(parsed.header.cwd, origCwd);
+    assert.equal(parsed.eventCount, 4);
+    assert.equal(parsed.lastSeq, 4);
+    assert.equal(parsed.blank, false);
+    assert.equal(parsed.lastPromptAt, 1797300005000);
+    assert.equal(parsed.lastTitleEvent?.data?.title, 'My Real Title');
+
+    const rewritten = rewriteSessionHeaderCwd(buf, 'session.v4.jsonl.zstd', nextCwd);
+    assert.equal(rewritten.changed, true);
+    const reparsed = parseSessionLogBuffer(rewritten.buffer, 'session.v4.jsonl.zstd');
+    assert.equal(reparsed.header.cwd, nextCwd);
+    assert.deepEqual(reparsed.rawEventLines, parsed.rawEventLines);
+    assert.equal(reparsed.contentSha256, parsed.contentSha256);
+
+    assert.equal(isEventPrefix(parsed.rawEventLines.slice(0, 2), parsed.rawEventLines), true);
+    assert.equal(isEventPrefix(parsed.rawEventLines, parsed.rawEventLines), false);
+    assert.equal(isEventPrefix(['{"diff":1}'], parsed.rawEventLines), false);
+
+    const cache = buildSessionProjCacheRecord(reparsed, nextCwd);
+    assert.equal(cache.version, 7);
+    assert.equal(cache.record.identity.formatVersion, 4);
+    assert.equal(cache.record.identity.cwd, nextCwd);
+    assert.equal(cache.record.identity.inheritedEventCount, 0);
+    assert.equal(cache.record.rows.title.val, 'My Real Title');
+    assert.equal(cache.record.rows.titleSnapshot.val.title, 'My Real Title');
+    assert.equal(cache.record.rows.sessionListMetadata.val.blank, false);
+    assert.equal(cache.record.rows.sessionListMetadata.val.lastPromptAt, 1797300005000);
+    assert.equal(cache.record.rows.workingDirectory.val, nextCwd);
+    assert.equal(cache.record.rows.workingDirectoryHost.val, null);
+  });
+
+  it('syncs remote workspaces as local proxies with titles, unifies default workspace, avoids sync loops, and translates round-trips', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-mpc-ws-sync-'));
+    const homeA = path.join(tmp, 'homeA');
+    const homeB = path.join(tmp, 'homeB');
+    const homeC = path.join(tmp, 'homeC');
+    const remoteOnlyPath = process.platform === 'win32'
+      ? '/Users/dev/remote-only-dsh'
+      : 'Z:\\NonExistent\\DSH';
+    const defPathA = process.platform === 'win32'
+      ? 'C:\\Users\\OtherOwner\\Documents\\deepseek-harness\\default-workspace'
+      : '/Users/other/Documents/deepseek-harness/default-workspace';
+    const defPathB = path.join(tmp, 'b-home', 'Documents', 'deepseek-harness', 'default-workspace');
+    const realProjC = path.join(tmp, 'real-proj-c');
+
+    await fs.mkdir(path.join(homeA, 'sessions', encodeSessionSlug(remoteOnlyPath), 'sess-dsh-1'), { recursive: true });
+    await fs.mkdir(path.join(homeA, 'sessions', encodeSessionSlug(defPathA), 'sess-def-1'), { recursive: true });
+    await fs.mkdir(path.join(homeA, 'storages'), { recursive: true });
+    await fs.mkdir(path.join(homeB, 'storages'), { recursive: true });
+    await fs.mkdir(defPathB, { recursive: true });
+    await fs.mkdir(path.join(homeC, 'storages'), { recursive: true });
+    await fs.mkdir(realProjC, { recursive: true });
+
+    const sessDshBuf = makeZstdSession('sess-dsh-1', remoteOnlyPath, [
+      { type: 'turn/start', seq: 1, time: 1797300001000, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, time: 1797300002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } },
+      { type: 'session/title', seq: 3, time: 1797300003000, data: { title: 'Multi-PC Workspace Test', messageSeqs: [2], source: { kind: 'fallback' } } },
+      { type: 'turn/end', seq: 4, time: 1797300004000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]);
+    const sessDefBuf = makeZstdSession('sess-def-1', defPathA, [
+      { type: 'turn/start', seq: 1, time: 1797300010000, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, time: 1797300011000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'default chat' }] } },
+      { type: 'session/title', seq: 3, time: 1797300012000, data: { title: 'Default Chat', messageSeqs: [2], source: { kind: 'fallback' } } },
+      { type: 'turn/end', seq: 4, time: 1797300013000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]);
+
+    await fs.writeFile(
+      path.join(homeA, 'sessions', encodeSessionSlug(remoteOnlyPath), 'sess-dsh-1', 'session.v4.jsonl.zstd'),
+      sessDshBuf,
+    );
+    await fs.writeFile(
+      path.join(homeA, 'sessions', encodeSessionSlug(defPathA), 'sess-def-1', 'session.v4.jsonl.zstd'),
+      sessDefBuf,
+    );
+    await fs.writeFile(
+      path.join(homeA, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          defaultWorkspaceId: 'ws-a-def',
+          workspaceIds: ['ws-a-dsh', 'ws-a-def'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-a-dsh': { path: remoteOnlyPath, title: 'DSH', sessionIds: ['sess-dsh-1'] },
+            'ws-a-def': { path: defPathA, title: 'default-workspace', sessionIds: ['sess-def-1'] },
+          },
+        },
+      }, null, 2),
+    );
+    await fs.writeFile(
+      path.join(homeB, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          defaultWorkspaceId: 'ws-b-def',
+          workspaceIds: ['ws-b-def'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-b-def': { path: defPathB, title: 'default-workspace', sessionIds: [] },
+          },
+        },
+      }, null, 2),
+    );
+    await fs.writeFile(
+      path.join(homeC, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-c-real'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-c-real': { path: realProjC, title: 'RealC', sessionIds: [] },
+          },
+        },
+      }, null, 2),
+    );
+
+    const rtA = await createMultiPcRuntime({ dshHome: homeA, listenPort: 0, lanDiscovery: false });
+    const rtB = await createMultiPcRuntime({ dshHome: homeB, listenPort: 0, lanDiscovery: false });
+    const rtC = await createMultiPcRuntime({ dshHome: homeC, listenPort: 0, lanDiscovery: false });
+
+    try {
+      await rtA.configStore.update((s) => {
+        s.deviceName = 'PC-Alpha';
+        s.sharedProjects.push({
+          id: 'dsh-ws-a',
+          workspaceId: 'ws-a-dsh',
+          name: 'DSH',
+          path: remoteOnlyPath,
+          readOnly: false,
+          autoDiscovered: false,
+        });
+      });
+      await rtB.configStore.update(s => { s.deviceName = 'PC-Beta'; });
+      await rtC.configStore.update(s => { s.deviceName = 'PC-Gamma'; });
+
+      const invA = rtA.peerServer.createInvite();
+      await rtB.peerServer.pairWithInvite(invA.token, `ws://127.0.0.1:${rtA.peerServer.getPort()}/ws`);
+
+      // 1. PC-B pulls settings + sessions from PC-A
+      const pullRes = await rtB.syncEngine.syncWithPeer(rtB.peerServer, rtA.identity.deviceId, {
+        direction: 'pull',
+        categories: ['settings', 'sessions'],
+        installPlugins: false,
+      });
+      assert.equal(pullRes.results.errors.length, 0);
+
+      // Verify remote workspace was materialized as a real proxy dir and NOT dropped
+      const rwList = rtB.configStore.getRemoteWorkspaces();
+      assert.equal(rwList.length, 1);
+      const proxyDir = rwList[0].localPath;
+      assert.equal((await fs.stat(proxyDir)).isDirectory(), true);
+      assert.equal(rtB.configStore.isRemoteWorkspaceStubPath(proxyDir), true);
+
+      const wsB = JSON.parse(await fs.readFile(path.join(homeB, 'storages', 'workspace.json'), 'utf8'));
+      const proxyWsEntry = Object.values(wsB.tables.workspaces).find(w => w.path.toLowerCase() === proxyDir.toLowerCase());
+      assert.ok(proxyWsEntry, 'Remote proxy workspace must be in workspace.json');
+      assert.ok(proxyWsEntry.sessionIds.includes('sess-dsh-1'));
+      assert.match(proxyWsEntry.title, /DSH \(PC-Alpha\)/);
+
+      // Verify session file moved to proxy slug, header.cwd rewritten, and projcache hydrated
+      const syncedDshPath = path.join(homeB, 'sessions', encodeSessionSlug(proxyDir), 'sess-dsh-1', 'session.v4.jsonl.zstd');
+      const parsedB = parseSessionLogBuffer(await fs.readFile(syncedDshPath), 'session.v4.jsonl.zstd');
+      assert.equal(parsedB.header.cwd, proxyDir);
+
+      const cacheB = JSON.parse(await fs.readFile(path.join(homeB, 'storages', 'session_projcache', 'sessions', 'sess-dsh-1.json'), 'utf8'));
+      assert.equal(cacheB.version, 7);
+      assert.equal(cacheB.record.identity.cwd, proxyDir);
+      assert.equal(cacheB.record.rows.title.val, 'Multi-PC Workspace Test');
+
+      // Verify proxy stub is NOT auto-shared in PC-B's sharedProjects
+      const sharedB = await rtB.configStore.refreshDiscoveredProjects();
+      assert.equal(sharedB.some(p => p.path.toLowerCase() === proxyDir.toLowerCase()), false);
+
+      // Verify default-workspace session unified into PC-B's existing default-workspace
+      assert.equal(Object.keys(wsB.tables.workspaces).length, 2); // default-workspace + DSH proxy
+      assert.ok(wsB.tables.workspaces['ws-b-def'].sessionIds.includes('sess-def-1'));
+      const syncedDefPath = path.join(homeB, 'sessions', encodeSessionSlug(defPathB), 'sess-def-1', 'session.v4.jsonl.zstd');
+      const parsedDefB = parseSessionLogBuffer(await fs.readFile(syncedDefPath), 'session.v4.jsonl.zstd');
+      assert.equal(parsedDefB.header.cwd, defPathB);
+      const cacheDefB = JSON.parse(await fs.readFile(path.join(homeB, 'storages', 'session_projcache', 'sessions', 'sess-def-1.json'), 'utf8'));
+      assert.equal(cacheDefB.record.rows.title.val, 'Default Chat');
+
+      // 2. Immediate second Two-Way Sync must find ZERO session diffs (no sync loop!)
+      const secondDry = await rtB.syncEngine.syncWithPeer(rtB.peerServer, rtA.identity.deviceId, {
+        direction: 'both',
+        categories: ['sessions'],
+        dryRun: true,
+      });
+      assert.equal(secondDry.diff.pull.length, 0);
+      assert.equal(secondDry.diff.push.length, 0);
+
+      // 3. Round-trip push from a remote proxy on PC-B back to PC-C's real native directory realProjC
+      const proxyForC = await rtB.syncEngine.ensureLocalWorkspaceForRemote({
+        peerId: rtC.identity.deviceId,
+        peerName: 'PC-Gamma',
+        remotePath: realProjC,
+        remoteWorkspaceId: 'ws-c-real',
+        title: 'RealC',
+      });
+      // Since realProjC exists on disk in this single-host test, test stub push explicitly via upsertRemoteWorkspace + stub folder
+      const stubDirForC = path.join(rtB.configStore.getRemoteWorkspacesDir(), 'gamma', 'ws-c-real', 'RealC');
+      await fs.mkdir(stubDirForC, { recursive: true });
+      const realStubDirForC = await fs.realpath(stubDirForC);
+      await rtB.configStore.upsertRemoteWorkspace({
+        localPath: realStubDirForC,
+        peerId: rtC.identity.deviceId,
+        peerName: 'PC-Gamma',
+        remoteWorkspaceId: 'ws-c-real',
+        remoteProjectId: 'realc-ws-c-re',
+        remotePath: realProjC,
+        title: 'RealC',
+        displayTitle: 'RealC (PC-Gamma)',
+        isStub: true,
+      });
+      assert.ok(proxyForC);
+      const newSessOnB = makeZstdSession('sess-from-b', realStubDirForC, [
+        { type: 'turn/start', seq: 1, time: 1797300020000, data: { turn: 1 } },
+        { type: 'user/message', seq: 2, time: 1797300021000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'from B' }] } },
+        { type: 'session/title', seq: 3, time: 1797300022000, data: { title: 'Created On PC-B', messageSeqs: [2], source: { kind: 'fallback' } } },
+        { type: 'turn/end', seq: 4, time: 1797300023000, data: { turn: 1, reason: { kind: 'completed' } } },
+      ]);
+      await fs.mkdir(path.join(homeB, 'sessions', encodeSessionSlug(realStubDirForC), 'sess-from-b'), { recursive: true });
+      await fs.writeFile(
+        path.join(homeB, 'sessions', encodeSessionSlug(realStubDirForC), 'sess-from-b', 'session.v4.jsonl.zstd'),
+        newSessOnB,
+      );
+
+      const invC = rtC.peerServer.createInvite();
+      await rtB.peerServer.pairWithInvite(invC.token, `ws://127.0.0.1:${rtC.peerServer.getPort()}/ws`);
+      const pushRes = await rtB.syncEngine.syncWithPeer(rtB.peerServer, rtC.identity.deviceId, {
+        direction: 'push',
+        categories: ['settings', 'sessions'],
+        installPlugins: false,
+      });
+      assert.equal(pushRes.results.errors.length, 0);
+
+      const realRealProjC = await fs.realpath(realProjC);
+      const cSessPath = path.join(homeC, 'sessions', encodeSessionSlug(realRealProjC), 'sess-from-b', 'session.v4.jsonl.zstd');
+      const parsedC = parseSessionLogBuffer(await fs.readFile(cSessPath), 'session.v4.jsonl.zstd');
+      assert.equal(parsedC.header.cwd, realRealProjC);
+      const cacheC = JSON.parse(await fs.readFile(path.join(homeC, 'storages', 'session_projcache', 'sessions', 'sess-from-b.json'), 'utf8'));
+      assert.equal(cacheC.record.identity.cwd, realRealProjC);
+      assert.equal(cacheC.record.rows.title.val, 'Created On PC-B');
+      assert.equal(rtC.configStore.findRemoteWorkspaceByLocalPath(realRealProjC), null);
+      assert.equal(rtC.configStore.getRemoteWorkspaces().some(r => r.remotePath === realProjC), false);
+
+      // 4. Append a turn to sess-from-b on PC-B and Two-Way Sync to PC-C -> eventCount wins & CWD stays realRealProjC
+      const extendedOnB = makeZstdSession('sess-from-b', realStubDirForC, [
+        { type: 'turn/start', seq: 1, time: 1797300020000, data: { turn: 1 } },
+        { type: 'user/message', seq: 2, time: 1797300021000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'from B' }] } },
+        { type: 'session/title', seq: 3, time: 1797300022000, data: { title: 'Created On PC-B', messageSeqs: [2], source: { kind: 'fallback' } } },
+        { type: 'turn/end', seq: 4, time: 1797300023000, data: { turn: 1, reason: { kind: 'completed' } } },
+        { type: 'turn/start', seq: 5, time: 1797300030000, data: { turn: 2 } },
+        { type: 'turn/end', seq: 6, time: 1797300031000, data: { turn: 2, reason: { kind: 'completed' } } },
+      ]);
+      await fs.writeFile(
+        path.join(homeB, 'sessions', encodeSessionSlug(realStubDirForC), 'sess-from-b', 'session.v4.jsonl.zstd'),
+        extendedOnB,
+      );
+      const twoWayRes = await rtB.syncEngine.syncWithPeer(rtB.peerServer, rtC.identity.deviceId, {
+        direction: 'both',
+        categories: ['sessions'],
+        installPlugins: false,
+      });
+      assert.equal(twoWayRes.results.errors.length, 0);
+      const parsedCAfter = parseSessionLogBuffer(await fs.readFile(cSessPath), 'session.v4.jsonl.zstd');
+      assert.equal(parsedCAfter.eventCount, 6);
+      assert.equal(parsedCAfter.header.cwd, realRealProjC);
+    } finally {
+      await rtA.dispose();
+      await rtB.dispose();
+      await rtC.dispose();
+      await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('repairs pre-existing v1.0.1 broken orphan sessions via reconcileSyncedWorkspaces', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-mpc-repair-'));
+    try {
+      const dshHome = path.join(tmp, 'dsh');
+      const defDir = path.join(tmp, 'user', 'Documents', 'deepseek-harness', 'default-workspace');
+      await fs.mkdir(defDir, { recursive: true });
+      await fs.mkdir(path.join(dshHome, 'storages'), { recursive: true });
+      await fs.writeFile(
+        path.join(dshHome, 'storages', 'workspace.json'),
+        JSON.stringify({
+          unit: { name: 'workspace', version: 2 },
+          global: { initialized: true, defaultWorkspaceId: 'ws-local-def', workspaceIds: ['ws-local-def'], archivedSessionIds: [], pinnedSessionIds: [] },
+          tables: { workspaces: { 'ws-local-def': { path: defDir, title: 'default-workspace', sessionIds: [] } } },
+        }),
+      );
+
+      const orphanProjPath = process.platform === 'win32'
+        ? '/Users/orphan/dev/orphan-app'
+        : 'Z:\\Missing\\OrphanApp';
+      const orphanDefPath = process.platform === 'win32'
+        ? 'C:\\Users\\Shaikat\\Documents\\deepseek-harness\\default-workspace'
+        : '/Users/Shaikat/Documents/deepseek-harness/default-workspace';
+
+      const orphanSlug1 = encodeSessionSlug(orphanProjPath);
+      const orphanSlug2 = encodeSessionSlug(orphanDefPath);
+      await fs.mkdir(path.join(dshHome, 'sessions', orphanSlug1, 'sess-orphan-1'), { recursive: true });
+      await fs.mkdir(path.join(dshHome, 'sessions', orphanSlug2, 'sess-def-orphan'), { recursive: true });
+
+      await fs.writeFile(
+        path.join(dshHome, 'sessions', orphanSlug1, 'sess-orphan-1', 'session.v4.jsonl.zstd'),
+        makeZstdSession('sess-orphan-1', orphanProjPath, [
+          { type: 'turn/start', seq: 1, time: 1797300001000, data: { turn: 1 } },
+          { type: 'session/title', seq: 2, time: 1797300002000, data: { title: 'Orphan Session Title', messageSeqs: [], source: { kind: 'fallback' } } },
+        ]),
+      );
+      await fs.writeFile(
+        path.join(dshHome, 'sessions', orphanSlug2, 'sess-def-orphan', 'session.v4.jsonl.zstd'),
+        makeZstdSession('sess-def-orphan', orphanDefPath, [
+          { type: 'turn/start', seq: 1, time: 1797300003000, data: { turn: 1 } },
+          { type: 'session/title', seq: 2, time: 1797300004000, data: { title: 'Orphan Default Chat', messageSeqs: [], source: { kind: 'fallback' } } },
+        ]),
+      );
+
+      const store = new ConfigStore({ dshHome });
+      await store.load();
+      const engine = new SyncEngine({ configStore: store });
+      const report = await engine.reconcileSyncedWorkspaces();
+
+      assert.equal(report.scannedSessions, 2);
+      assert.equal(report.sessionsMigrated, 2);
+      assert.equal(report.titlesHydrated, 2);
+      assert.equal(report.workspacesRegistered, 1);
+
+      // Stale directories removed
+      await assert.rejects(fs.stat(path.join(dshHome, 'sessions', orphanSlug1)));
+      await assert.rejects(fs.stat(path.join(dshHome, 'sessions', orphanSlug2)));
+
+      // Both projcache files exist with real titles & matching cwd
+      const rw = store.getRemoteWorkspaces()[0];
+      assert.ok(rw);
+      const cache1 = JSON.parse(await fs.readFile(path.join(dshHome, 'storages', 'session_projcache', 'sessions', 'sess-orphan-1.json'), 'utf8'));
+      assert.equal(cache1.record.rows.title.val, 'Orphan Session Title');
+      assert.equal(cache1.record.identity.cwd, rw.localPath);
+
+      const realDefDir = await fs.realpath(defDir);
+      const cache2 = JSON.parse(await fs.readFile(path.join(dshHome, 'storages', 'session_projcache', 'sessions', 'sess-def-orphan.json'), 'utf8'));
+      assert.equal(cache2.record.rows.title.val, 'Orphan Default Chat');
+      assert.equal(cache2.record.identity.cwd, realDefDir);
+
+      const wsJson = JSON.parse(await fs.readFile(path.join(dshHome, 'storages', 'workspace.json'), 'utf8'));
+      assert.ok(wsJson.tables.workspaces['ws-local-def'].sessionIds.includes('sess-def-orphan'));
+      const orphanWs = Object.values(wsJson.tables.workspaces).find(w => w.path === rw.localPath);
+      assert.ok(orphanWs && orphanWs.sessionIds.includes('sess-orphan-1'));
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

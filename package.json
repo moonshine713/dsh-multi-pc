@@ -1,7 +1,7 @@
 {
   "name": "dsh-multi-pc",
-  "version": "1.0.1",
-  "description": "Cross-platform multi-PC sync & live remote workspace plugin for DeepSeek Harness — E2EE P2P over LAN, Tailscale, or Cloudflare Quick Tunnel; sync sessions, plugins, skills, settings, and credentials; browse/edit remote files, run remote terminals, bind AI agent tools to another PC, and mirror project folders.",
+  "version": "2.0.0",
+  "description": "Chrome-Sync-style GitHub-backed Cloud Sync & optional E2EE P2P multi-PC plugin for DeepSeek Harness — continuous sync for settings, plugins, portable sessions, zero-knowledge encrypted vault, Origin-Relative Delta + unpushed bundle project sync, 3-layer dependency & Preflight Doctor bootstrap, plus optional Legacy P2P remote workspaces.",
   "type": "module",
   "license": "MIT",
   "author": "mujahidul1slam",
@@ -25,6 +25,8 @@
     "dsh",
     "dsh-plugin",
     "multi-pc",
+    "cloud-sync",
+    "github-sync",
     "sync",
     "remote-workspace",
     "p2p",
